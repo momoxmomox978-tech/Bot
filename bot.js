@@ -13,44 +13,52 @@ const client = new Client({
 const CHANNEL_ID = '1578874628061921413'; 
 let lastPingTime = Date.now(); 
 
-// نظام حفظ التحديثات في الذاكرة
+// متغير حفظ حالة التحديث
 let latestUpdate = {
-    version: "1.0.0",
-    url: "",
-    features: "لا يوجد تحديثات حالياً.",
-    hasUpdate: false
+    hasUpdate: false,
+    url: "https://t.me/ProModsStore",
+    features: "لا يوجد تحديثات حالياً."
 };
 
-// 1. خادم الويب (للموقع ليسأل عن التحديث ويرسل النبض)
+// 1. خادم الويب (للموقع والبوت)
 const server = http.createServer((req, res) => {
-    // السماح بالوصول من المتصفح (CORS)
+    // إعدادات CORS للسماح للموقع بالاتصال
     res.setHeader('Access-Control-Allow-Origin', '*');
-    
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Content-Type', 'application/json');
+
+    if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+    }
+
     if (req.url === '/ping') {
         lastPingTime = Date.now();
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end('Pong!');
+        res.writeHead(200);
+        res.end(JSON.stringify({ status: "ok", message: "Pong" }));
     } 
     else if (req.url === '/api/check-update') {
-        // الموقع يسأل هنا: هل يوجد تحديث؟
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200);
         res.end(JSON.stringify(latestUpdate));
     } 
     else {
-        res.writeHead(404); 
-        res.end('Not found');
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: "Not found" }));
     }
 });
 
-server.listen(process.env.PORT || 3000, () => console.log('🌐 Web Server Ready'));
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+    console.log(`🌐 Web Server is running on port ${PORT}`);
+});
 
 // 2. أوامر البوت
 client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
 
-    // أمر نشر تحديث في القناة (ونظام الموقع)
     if (message.content === '!تحديث' || message.content === '!update') {
-        await message.reply('📝 أرسل لي رابط التحديث والمميزات في رسالة واحدة.\n*(سيتم عرضها في القناة، وسيظهر تنبيه إجباري لكل من يفتح الموقع).*');
+        await message.reply('📝 أرسل لي رابط التحديث والمميزات في رسالة واحدة.');
         
         const filter = m => m.author.id === message.author.id;
         const collector = message.channel.createMessageCollector({ filter, max: 1, time: 60000 });
@@ -58,35 +66,32 @@ client.on('messageCreate', async (message) => {
         collector.on('collect', async (msg) => {
             const content = msg.content;
             const lines = content.split('\n');
-            const updateUrl = lines[0].trim(); // السطر الأول يعتبر رابط التحميل
-
-            // تحديث الحالة في ذاكرة البوت
+            
+            // تحديث البيانات في الذاكرة
             latestUpdate = {
-                version: Date.now().toString(),
-                url: updateUrl,
-                features: content,
-                hasUpdate: true
+                hasUpdate: true,
+                url: lines[0].trim(),
+                features: content
             };
 
-            // إرسال بطاقة الإعلان في ديسكورد
             const embed = {
                 color: 0x7c5cff,
                 title: '🚀 تحديث جديد متاح الآن!',
                 description: content,
                 timestamp: new Date(),
-                footer: { text: 'Nexora Ultra - نظام التحديثات' }
+                footer: { text: 'Nexora Ultra' }
             };
 
             const channel = client.channels.cache.get(CHANNEL_ID);
             if (channel) {
                 await channel.send({ embeds: [embed] });
-                await msg.reply('✅ **تم نشر التحديث في القناة! وسيظهر تنبيه إجباري لمن يفتح الموقع الآن.**');
+                await msg.reply('✅ **تم النشر! سيظهر تنبيه إجباري لكل من يفتح الموقع.**');
             }
         });
     }
 });
 
-// 3. التنبيه اليومي (إذا لم يستقبل إشارة من الموقع)
+// 3. التنبيه اليومي
 setInterval(async () => {
     const now = Date.now();
     const hoursSinceLastPing = (now - lastPingTime) / (1000 * 60 * 60);
@@ -100,7 +105,7 @@ setInterval(async () => {
 client.once('ready', () => {
     console.log(`✅ البوت شغال: ${client.user.tag}`);
     const channel = client.channels.cache.get(CHANNEL_ID);
-    if (channel) channel.send("✅ **نظام التحديثات الإجبارية جاهز!**\nاكتب `!تحديث` لنشر تحديث جديد.");
+    if (channel) channel.send("✅ **البوت شغال ونظام التحديثات جاهز!**");
 });
 
 client.login(process.env.DISCORD_TOKEN);
