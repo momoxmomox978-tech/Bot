@@ -13,16 +13,16 @@ const client = new Client({
 const CHANNEL_ID = '1578874628061921413'; 
 let lastPingTime = Date.now(); 
 
-// متغير حفظ حالة التحديث
+// الحالة الافتراضية (لا يوجد تحديث)
 let latestUpdate = {
     hasUpdate: false,
-    url: "https://t.me/ProModsStore",
+    url: "",
     features: "لا يوجد تحديثات حالياً."
 };
 
-// 1. خادم الويب (للموقع والبوت)
+// 1. خادم الويب (الذي يرد على الموقع)
 const server = http.createServer((req, res) => {
-    // إعدادات CORS للسماح للموقع بالاتصال
+    // السماح للمتصفح بالاتصال (CORS)
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Content-Type', 'application/json');
@@ -67,7 +67,7 @@ client.on('messageCreate', async (message) => {
             const content = msg.content;
             const lines = content.split('\n');
             
-            // تحديث البيانات في الذاكرة
+            // حفظ التحديث في الذاكرة
             latestUpdate = {
                 hasUpdate: true,
                 url: lines[0].trim(),
@@ -91,7 +91,7 @@ client.on('messageCreate', async (message) => {
     }
 });
 
-// 3. التنبيه اليومي
+// 3. التنبيه اليومي (إذا لم يستقبل إشارة من الموقع)
 setInterval(async () => {
     const now = Date.now();
     const hoursSinceLastPing = (now - lastPingTime) / (1000 * 60 * 60);
