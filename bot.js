@@ -8,12 +8,14 @@ const {
     PermissionsBitField,
 } = require('discord.js');
 
-const CHANNEL_ID = process.env.CHANNEL_ID || '1578874628061921413';
+let activeChannelId = process.env.CHANNEL_ID || '1578874628061921413';
+const DEVELOPER_ID = process.env.DEVELOPER_ID || '';
 const PORT = process.env.PORT || 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const startedAt = Date.now();
 const STATIC_TOKEN = process.env.VERIFY_TOKEN || 'NX-ULTRA-2024';
-const generatedTokens = new Set();
+const validTokens = [STATIC_TOKEN];
+let visits = 0;
 
 // ---------- in-memory state ----------
 const state = { hasUpdate: false, url: '', features: '' };
@@ -31,7 +33,7 @@ const client = new Client({
 
 async function getChannel() {
     try {
-        return client.channels.cache.get(CHANNEL_ID) || (await client.channels.fetch(CHANNEL_ID));
+        return client.channels.cache.get(activeChannelId) || (await client.channels.fetch(activeChannelId));
     } catch (err) {
         console.error('تعذر الوصول إلى القناة:', err.message);
         return null;
@@ -46,18 +48,33 @@ function formatUptime(ms) {
     return `${d} يوم، ${h} ساعة، ${m} دقيقة`;
 }
 
-function canManage(message) {
-    return (
+function isAuthorized(message) {
+    if (DEVELOPER_ID && message.author.id === DEVELOPER_ID) return true;
+    return Boolean(
         message.member &&
-        message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
+        message.member.permissions.has(PermissionsBitField.Flags.Administrator)
     );
+}
+
+const DENIED = '⛔ هذا الأمر متاح فقط للمسؤولين (Administrator) أو المطور.';
+
+// يغلّف الأوامر المحمية بفحص الصلاحية
+function admin(handler) {
+    return async (message, args) => {
+        if (!isAuthorized(message)) return message.reply(DENIED);
+        return handler(message, args);
+    };
+}
+
+function randomBlock() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let out = '';
+    for (const b of crypto.randomBytes(4)) out += chars[b % chars.length];
+    return out;
 }
 
 // ---------- commands ----------
 async function handleUpdate(message) {
-    if (!canManage(message)) {
-        return message.reply('⛔ هذا الأمر يتطلب صلاحية "إدارة السيرفر".');
-    }
     await message.reply('📝 أرسل الآن **الرابط** والمميزات في رسالة واحدة (الرابط أولاً ثم المميزات). لديك 60 ثانية.');
 
     let collected;
@@ -100,9 +117,6 @@ async function handleUpdate(message) {
 }
 
 async function handleCancel(message) {
-    if (!canManage(message)) {
-        return message.reply('⛔ هذا الأمر يتطلب صلاحية "إدارة السيرفر".');
-    }
     state.hasUpdate = false;
     state.url = '';
     state.features = '';
@@ -110,12 +124,40 @@ async function handleCancel(message) {
 }
 
 async function handleGenerate(message) {
-    if (!canManage(message)) {
-        return message.reply('⛔ هذا الأمر يتطلب صلاحية "إدارة السيرفر".');
-    }
-    const token = 'NX-' + crypto.randomBytes(8).toString('hex').toUpperCase();
-    generatedTokens.add(token);
+    let token;
+    do {
+        token = `NX-${randomBlock()}-${randomBlock()}`;
+    } while (validTokens.includes(token));
+    validTokens.push(token);
     return message.reply(`🔑 التوكن الجديد: \`${token}\`\n(محفوظ في الذاكرة فقط، ويُمسح عند إعادة تشغيل البوت.)`);
+}
+
+async function handleStats(message) {
+    return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${validTokens.length}`);
+}
+
+async function handleBroadcast(message, args) {
+    if (!args) return message.reply('❗ الاستخدام: !اذاعة [الرسالة]');
+    const channel = await getChannel();
+    if (!channel) return message.reply('❌ تعذر الوصول إلى القناة المحددة. استخدم !قناة [ID].');
+    await channel.send({ content: args.slice(0, 2000), allowedMentions: { parse: [] } });
+    return message.reply('✅ تم إرسال الإذاعة.');
+}
+
+async function handleChannel(message, args) {
+    const id = (args || '').trim().replace(/^<#(\d+)>$/, '$1');
+    if (!/^\d{15,25}$/.test(id)) return message.reply('❗ الاستخدام: !قناة [ID] (أرقام فقط).');
+    let channel;
+    try {
+        channel = await client.channels.fetch(id);
+    } catch {
+        channel = null;
+    }
+    if (!channel || !channel.isTextBased()) {
+        return message.reply('❌ لم أجد قناة نصية بهذا المعرف، أو لا أملك صلاحية الوصول إليها.');
+    }
+    activeChannelId = id;
+    return message.reply(`✅ تم تغيير قناة التحديثات إلى <#${id}>.\n(يُحفظ في الذاكرة فقط؛ لجعله دائماً عيّن المتغير CHANNEL_ID في Railway.)`);
 }
 
 async function handleStatus(message) {
@@ -125,7 +167,7 @@ async function handleStatus(message) {
             '🟢 حالة البوت: Online',
             `🔄 حالة التحديث: ${state.hasUpdate ? 'يوجد تحديث نشط' : 'لا يوجد تحديث نشط'}`,
             `🔗 رابط التحديث الحالي: ${state.hasUpdate ? state.url : 'لا يوجد'}`,
-            `#️⃣ معرف القناة (CHANNEL_ID): ${CHANNEL_ID}`,
+            `#️⃣ معرف القناة (CHANNEL_ID): ${activeChannelId}`,
         ].join('\n')
     );
 }
@@ -136,7 +178,7 @@ async function handleSettings(message) {
             '⚙️ **إعدادات البوت**',
             `🤖 الاسم: ${client.user.tag}`,
             `⏱️ وقت التشغيل: ${formatUptime(Date.now() - startedAt)}`,
-            `#️⃣ القناة: ${CHANNEL_ID}`,
+            `#️⃣ القناة: ${activeChannelId}`,
             `🌐 منفذ الخادم: ${PORT}`,
             `📡 آخر إشارة /ping: ${new Date(lastPing).toISOString()}`,
             '⏰ مهلة التنبيه: 24 ساعة',
@@ -145,12 +187,20 @@ async function handleSettings(message) {
 }
 
 const commands = {
-    'تحديث': handleUpdate,
-    update: handleUpdate,
-    'إلغاء': handleCancel,
-    cancel: handleCancel,
-    'توليد': handleGenerate,
-    generate: handleGenerate,
+    'تحديث': admin(handleUpdate),
+    update: admin(handleUpdate),
+    'إلغاء': admin(handleCancel),
+    cancel: admin(handleCancel),
+    'توليد': admin(handleGenerate),
+    generate: admin(handleGenerate),
+    'احصائيات': admin(handleStats),
+    'إحصائيات': admin(handleStats),
+    stats: admin(handleStats),
+    'اذاعة': admin(handleBroadcast),
+    'إذاعة': admin(handleBroadcast),
+    broadcast: admin(handleBroadcast),
+    'قناة': admin(handleChannel),
+    channel: admin(handleChannel),
     'حالة': handleStatus,
     status: handleStatus,
     'اعدادات': handleSettings,
@@ -160,13 +210,15 @@ const commands = {
 client.on('messageCreate', async (message) => {
     try {
         if (message.author.bot || !message.content.startsWith('!')) return;
-        const name = message.content.slice(1).trim().split(/\s+/)[0].toLowerCase();
+        const body = message.content.slice(1).trim();
+        const name = body.split(/\s+/)[0].toLowerCase();
         if (!name) return;
-        const handler = commands[name];
+        const args = body.slice(name.length).trim();
+        const handler = Object.hasOwn(commands, name) ? commands[name] : null;
         if (handler) {
-            await handler(message);
+            await handler(message, args);
         } else {
-            await message.reply('الأمر غير معروف، الأوامر المتاحة هي: !تحديث، !إلغاء، !حالة');
+            await message.reply('الأمر غير معروف، الأوامر المتاحة هي: !تحديث، !إلغاء، !إذاعة، !إحصائيات، !قناة، !توليد، !حالة، !اعدادات');
         }
     } catch (err) {
         console.error('خطأ أثناء تنفيذ الأمر:', err);
@@ -212,18 +264,23 @@ const server = http.createServer((req, res) => {
         const { pathname } = new URL(req.url, 'http://localhost');
         if (pathname === '/ping') {
             lastPing = Date.now();
+            visits++;
             pingAlertSent = false;
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             return res.end(JSON.stringify({ status: 'ok' }));
         }
         if (pathname === '/api/verify-token') {
             const token = new URL(req.url, 'http://localhost').searchParams.get('token') || '';
-            const valid = token === STATIC_TOKEN || generatedTokens.has(token);
+            const valid = validTokens.includes(token);
             res.writeHead(200, {
                 'Content-Type': 'application/json; charset=utf-8',
                 'Cache-Control': 'no-store',
             });
             return res.end(JSON.stringify({ valid }));
+        }
+        if (pathname === '/api/stats') {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(JSON.stringify({ visits }));
         }
         if (pathname === '/api/check-update') {
             const payload = JSON.stringify({
