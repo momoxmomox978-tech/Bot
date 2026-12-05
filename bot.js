@@ -52,4 +52,9 @@ client.on('messageCreate', async (message) => {
 });
 
 client.once('ready', () => console.log(`✅ Bot Ready: ${client.user.tag}`));
-client.login(process.env.DISCORD_TOKEN);
+if (!process.env.DISCORD_TOKEN) {
+    console.error('❌ DISCORD_TOKEN غير موجود في المتغيرات (Variables). الخادم يعمل لكن البوت غير متصل.');
+} else {
+    client.login(process.env.DISCORD_TOKEN).catch(err => console.error('❌ فشل تسجيل الدخول:', err.message));
+}
+process.on('unhandledRejection', err => console.error('Unhandled:', err));
