@@ -13,99 +13,43 @@ const client = new Client({
 const CHANNEL_ID = '1578874628061921413'; 
 let lastPingTime = Date.now(); 
 
-// الحالة الافتراضية (لا يوجد تحديث)
-let latestUpdate = {
-    hasUpdate: false,
-    url: "",
-    features: "لا يوجد تحديثات حالياً."
-};
+// الحالة الافتراضية
+let latestUpdate = { hasUpdate: false, url: "", features: "" };
 
-// 1. خادم الويب (الذي يرد على الموقع)
 const server = http.createServer((req, res) => {
-    // السماح للمتصفح بالاتصال (CORS)
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    res.setHeader('Content-Type', 'application/json');
-
-    if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
-        return;
-    }
+    res.setHeader('Content-Type', 'text/javascript'); // مهم لطريقة JSONP
 
     if (req.url === '/ping') {
         lastPingTime = Date.now();
-        res.writeHead(200);
-        res.end(JSON.stringify({ status: "ok", message: "Pong" }));
+        res.writeHead(200); res.end(JSON.stringify({ status: "ok" }));
     } 
-    else if (req.url === '/api/check-update') {
-        res.writeHead(200);
-        res.end(JSON.stringify(latestUpdate));
+    else if (req.url.startsWith('/api/check-update')) {
+        console.log("🔍 الموقع يسأل: هل يوجد تحديث؟");
+        res.writeHead(200); 
+        // الرد على الموقع بطريقة JSONP
+        res.end(`handleUpdateData(${JSON.stringify(latestUpdate)});`);
     } 
     else {
-        res.writeHead(404);
-        res.end(JSON.stringify({ error: "Not found" }));
+        res.writeHead(404); res.end();
     }
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-    console.log(`🌐 Web Server is running on port ${PORT}`);
-});
+server.listen(process.env.PORT || 3000, () => console.log('🌐 Web Server Ready'));
 
-// 2. أوامر البوت
 client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
-
     if (message.content === '!تحديث' || message.content === '!update') {
-        await message.reply('📝 أرسل لي رابط التحديث والمميزات في رسالة واحدة.');
-        
-        const filter = m => m.author.id === message.author.id;
-        const collector = message.channel.createMessageCollector({ filter, max: 1, time: 60000 });
-
+        await message.reply('📝 أرسل لي الرابط والمميزات في رسالة واحدة.');
+        const collector = message.channel.createMessageCollector({ filter: m => m.author.id === message.author.id, max: 1, time: 60000 });
         collector.on('collect', async (msg) => {
             const content = msg.content;
-            const lines = content.split('\n');
-            
-            // حفظ التحديث في الذاكرة
-            latestUpdate = {
-                hasUpdate: true,
-                url: lines[0].trim(),
-                features: content
-            };
-
-            const embed = {
-                color: 0x7c5cff,
-                title: '🚀 تحديث جديد متاح الآن!',
-                description: content,
-                timestamp: new Date(),
-                footer: { text: 'Nexora Ultra' }
-            };
-
-            const channel = client.channels.cache.get(CHANNEL_ID);
-            if (channel) {
-                await channel.send({ embeds: [embed] });
-                await msg.reply('✅ **تم النشر! سيظهر تنبيه إجباري لكل من يفتح الموقع.**');
-            }
+            latestUpdate = { hasUpdate: true, url: content.split('\n')[0].trim(), features: content };
+            await msg.reply('✅ تم النشر! الموقع الآن سيعرض التحديث لأي شخص يفتحه.');
+            client.channels.cache.get(CHANNEL_ID)?.send({ embeds: [{ color: 0x7c5cff, title: '🚀 تحديث جديد!', description: content }] });
         });
     }
 });
 
-// 3. التنبيه اليومي (إذا لم يستقبل إشارة من الموقع)
-setInterval(async () => {
-    const now = Date.now();
-    const hoursSinceLastPing = (now - lastPingTime) / (1000 * 60 * 60);
-    if (hoursSinceLastPing >= 24) {
-        const channel = client.channels.cache.get(CHANNEL_ID);
-        if (channel) channel.send("⚠️ **تنبيه:** مرت 24 ساعة دون استلام إشارة من الموقع!");
-        lastPingTime = now; 
-    }
-}, 60 * 60 * 1000); 
-
-client.once('ready', () => {
-    console.log(`✅ البوت شغال: ${client.user.tag}`);
-    const channel = client.channels.cache.get(CHANNEL_ID);
-    if (channel) channel.send("✅ **البوت شغال ونظام التحديثات جاهز!**");
-});
-
+client.once('ready', () => console.log(`✅ Bot Ready: ${client.user.tag}`));
 client.login(process.env.DISCORD_TOKEN);
