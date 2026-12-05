@@ -1,5 +1,6 @@
 require('dotenv').config();
 const http = require('http');
+const crypto = require('crypto');
 const {
     Client,
     GatewayIntentBits,
@@ -11,6 +12,8 @@ const CHANNEL_ID = process.env.CHANNEL_ID || '1578874628061921413';
 const PORT = process.env.PORT || 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const startedAt = Date.now();
+const STATIC_TOKEN = process.env.VERIFY_TOKEN || 'NX-ULTRA-2024';
+const generatedTokens = new Set();
 
 // ---------- in-memory state ----------
 const state = { hasUpdate: false, url: '', features: '' };
@@ -106,6 +109,15 @@ async function handleCancel(message) {
     return message.reply('✅ تم إلغاء التحديث بنجاح. الموقع الآن يعمل بشكل طبيعي للجميع.');
 }
 
+async function handleGenerate(message) {
+    if (!canManage(message)) {
+        return message.reply('⛔ هذا الأمر يتطلب صلاحية "إدارة السيرفر".');
+    }
+    const token = 'NX-' + crypto.randomBytes(8).toString('hex').toUpperCase();
+    generatedTokens.add(token);
+    return message.reply(`🔑 التوكن الجديد: \`${token}\`\n(محفوظ في الذاكرة فقط، ويُمسح عند إعادة تشغيل البوت.)`);
+}
+
 async function handleStatus(message) {
     return message.reply(
         [
@@ -137,6 +149,8 @@ const commands = {
     update: handleUpdate,
     'إلغاء': handleCancel,
     cancel: handleCancel,
+    'توليد': handleGenerate,
+    generate: handleGenerate,
     'حالة': handleStatus,
     status: handleStatus,
     'اعدادات': handleSettings,
@@ -201,6 +215,15 @@ const server = http.createServer((req, res) => {
             pingAlertSent = false;
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             return res.end(JSON.stringify({ status: 'ok' }));
+        }
+        if (pathname === '/api/verify-token') {
+            const token = new URL(req.url, 'http://localhost').searchParams.get('token') || '';
+            const valid = token === STATIC_TOKEN || generatedTokens.has(token);
+            res.writeHead(200, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+            });
+            return res.end(JSON.stringify({ valid }));
         }
         if (pathname === '/api/check-update') {
             const payload = JSON.stringify({
