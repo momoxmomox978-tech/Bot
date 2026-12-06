@@ -189,9 +189,24 @@ async function handleGenerate(message) {
     do {
         token = `NX-${randomBlock()}-${randomBlock()}`;
     } while (validTokens.some((x) => x.token === token));
-    validTokens.push({ token, expiresAt: Date.now() + minutes * 60_000 });
+    const expiresAt = Date.now() + minutes * 60_000;
+    validTokens.push({ token, expiresAt });
 
-    return reply.reply(`✅ تم توليد التوكن بنجاح: \`${token}\` - صلاحيته ستنتهي بعد ${minutes} دقيقة.`);
+    const ts = Math.floor(expiresAt / 1000);
+    const embed = new EmbedBuilder()
+        .setTitle('✅ تم توليد التوكن بنجاح')
+        .setColor(0x57f287)
+        .setDescription(`## \`${token}\``)
+        .addFields(
+            { name: '⏱️ مدة الصلاحية', value: `${minutes} دقيقة`, inline: true },
+            {
+                name: '📅 ينتهي في',
+                value: `<t:${ts}:F> (<t:${ts}:R>)\n${new Date(expiresAt).toISOString().replace('T', ' ').slice(0, 19)} UTC`,
+                inline: true,
+            }
+        )
+        .setTimestamp();
+    return reply.reply({ embeds: [embed] });
 }
 
 async function handleMyToken(message) {
@@ -310,9 +325,15 @@ const commands = {
     settings: handleSettings,
 };
 
+const handledMessages = new Set();
+
 client.on('messageCreate', async (message) => {
     try {
         if (message.author.bot || !message.content.startsWith('!')) return;
+        // حماية من معالجة الرسالة نفسها مرتين داخل هذه العملية
+        if (handledMessages.has(message.id)) return;
+        handledMessages.add(message.id);
+        if (handledMessages.size > 500) handledMessages.delete(handledMessages.values().next().value);
         const body = message.content.slice(1).trim();
         const name = body.split(/\s+/)[0].toLowerCase();
         if (!name) return;
@@ -375,7 +396,7 @@ const server = http.createServer((req, res) => {
         }
         if (pathname === '/api/verify-token') {
             const token = new URL(req.url, 'http://localhost').searchParams.get('token') || '';
-            const entry = findValidToken(token);
+            const entry = findValidToken(token.trim());
             const body = entry ? { valid: true, expiresAt: entry.expiresAt } : { valid: false };
             res.writeHead(200, {
                 'Content-Type': 'application/json; charset=utf-8',
