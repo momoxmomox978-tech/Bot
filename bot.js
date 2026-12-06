@@ -13,8 +13,25 @@ const DEVELOPER_ID = process.env.DEVELOPER_ID || '';
 const PORT = process.env.PORT || 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const startedAt = Date.now();
-const STATIC_TOKEN = process.env.VERIFY_TOKEN || 'NX-ULTRA-2024';
-const validTokens = [STATIC_TOKEN];
+const STATIC_TOKEN = process.env.VERIFY_TOKEN || 'NEXORA-VIP-2024';
+const USER_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+// expiresAt: رقم (ms) أو null = لا ينتهي أبداً
+const validTokens = [{ token: STATIC_TOKEN, expiresAt: null }];
+
+function pruneTokens() {
+    const now = Date.now();
+    for (let i = validTokens.length - 1; i >= 0; i--) {
+        const t = validTokens[i];
+        if (t.expiresAt !== null && t.expiresAt <= now) validTokens.splice(i, 1);
+    }
+}
+
+function findValidToken(token) {
+    const t = validTokens.find((x) => x.token === token);
+    if (!t) return null;
+    if (t.expiresAt !== null && t.expiresAt <= Date.now()) return null;
+    return t;
+}
 let visits = 0;
 
 // ---------- in-memory state ----------
@@ -127,13 +144,37 @@ async function handleGenerate(message) {
     let token;
     do {
         token = `NX-${randomBlock()}-${randomBlock()}`;
-    } while (validTokens.includes(token));
-    validTokens.push(token);
-    return message.reply(`🔑 التوكن الجديد: \`${token}\`\n(محفوظ في الذاكرة فقط، ويُمسح عند إعادة تشغيل البوت.)`);
+    } while (validTokens.some((x) => x.token === token));
+    validTokens.push({ token, expiresAt: null });
+    return message.reply(`🔑 التوكن الجديد: \`${token}\`\n(بدون انتهاء صلاحية. محفوظ في الذاكرة فقط، ويُمسح عند إعادة تشغيل البوت.)`);
+}
+
+async function handleMyToken(message) {
+    pruneTokens();
+    // إن كان لدى المستخدم توكن ساري، نعيد إرساله بدل توليد آخر
+    let entry = validTokens.find((x) => x.ownerId === message.author.id);
+    if (!entry) {
+        let token;
+        do {
+            token = `NX-${randomBlock()}-${randomBlock()}`;
+        } while (validTokens.some((x) => x.token === token));
+        entry = { token, expiresAt: Date.now() + USER_TOKEN_TTL_MS, ownerId: message.author.id };
+        validTokens.push(entry);
+    }
+    const exp = Math.floor(entry.expiresAt / 1000);
+    try {
+        await message.author.send(
+            `🔑 توكنك: \`${entry.token}\`\n⏳ ينتهي: <t:${exp}:F> (<t:${exp}:R>)`
+        );
+    } catch {
+        validTokens.splice(validTokens.indexOf(entry), 1);
+        return message.reply('❌ تعذر إرسال رسالة خاصة. فعّل الرسائل الخاصة من إعدادات الخصوصية في السيرفر ثم أعد المحاولة.');
+    }
+    if (message.guild) await message.reply('📩 أرسلت لك التوكن في الخاص.');
 }
 
 async function handleStats(message) {
-    return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${validTokens.length}`);
+    return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${(pruneTokens(), validTokens.length)}`);
 }
 
 async function handleBroadcast(message, args) {
@@ -201,6 +242,8 @@ const commands = {
     broadcast: admin(handleBroadcast),
     'قناة': admin(handleChannel),
     channel: admin(handleChannel),
+    'توكني': handleMyToken,
+    mytoken: handleMyToken,
     'حالة': handleStatus,
     status: handleStatus,
     'اعدادات': handleSettings,
@@ -244,6 +287,7 @@ client.on('error', (err) => console.error('Discord client error:', err));
 
 // ---------- daily ping watchdog ----------
 setInterval(async () => {
+    pruneTokens();
     try {
         if (Date.now() - lastPing >= DAY_MS && !pingAlertSent) {
             const channel = await getChannel();
@@ -271,12 +315,13 @@ const server = http.createServer((req, res) => {
         }
         if (pathname === '/api/verify-token') {
             const token = new URL(req.url, 'http://localhost').searchParams.get('token') || '';
-            const valid = validTokens.includes(token);
+            const entry = findValidToken(token);
+            const body = entry ? { valid: true, expiresAt: entry.expiresAt } : { valid: false };
             res.writeHead(200, {
                 'Content-Type': 'application/json; charset=utf-8',
                 'Cache-Control': 'no-store',
             });
-            return res.end(JSON.stringify({ valid }));
+            return res.end(JSON.stringify(body));
         }
         if (pathname === '/api/stats') {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
