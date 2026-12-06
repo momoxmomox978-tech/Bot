@@ -14,6 +14,7 @@ const PORT = process.env.PORT || 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const startedAt = Date.now();
 const GUEST_TOKEN_TTL_MS = Number(process.env.GUEST_TOKEN_TTL_MS) || 60 * 60 * 1000;
+const MAX_TOKEN_MINUTES = 525600; // سنة
 const USER_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // expiresAt: رقم (ms) أو null = لا ينتهي أبداً
 const validTokens = [];
@@ -163,12 +164,34 @@ async function handleCancel(message) {
 }
 
 async function handleGenerate(message) {
+    await message.reply('ممتاز! كم دقيقة تريد أن تكون صلاحية هذا التوكن؟ (اكتب رقماً فقط، مثلاً: 2 أو 60 أو 1440)');
+
+    let collected;
+    try {
+        collected = await message.channel.awaitMessages({
+            filter: (m) => m.author.id === message.author.id,
+            max: 1,
+            time: 30_000,
+            errors: ['time'],
+        });
+    } catch {
+        return message.channel.send('⌛ انتهت المهلة (30 ثانية). أعد المحاولة بكتابة !توليد.');
+    }
+
+    const reply = collected.first();
+    const text = reply.content.trim();
+    const minutes = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > MAX_TOKEN_MINUTES) {
+        return reply.reply(`❌ قيمة غير صالحة. اكتب رقماً صحيحاً بين 1 و ${MAX_TOKEN_MINUTES} دقيقة، ثم أعد المحاولة بكتابة !توليد.`);
+    }
+
     let token;
     do {
         token = `NX-${randomBlock()}-${randomBlock()}`;
     } while (validTokens.some((x) => x.token === token));
-    validTokens.push({ token, expiresAt: null });
-    return message.reply(`🔑 التوكن الجديد: \`${token}\`\n(بدون انتهاء صلاحية. محفوظ في الذاكرة فقط، ويُمسح عند إعادة تشغيل البوت.)`);
+    validTokens.push({ token, expiresAt: Date.now() + minutes * 60_000 });
+
+    return reply.reply(`✅ تم توليد التوكن بنجاح: \`${token}\` - صلاحيته ستنتهي بعد ${minutes} دقيقة.`);
 }
 
 async function handleMyToken(message) {
