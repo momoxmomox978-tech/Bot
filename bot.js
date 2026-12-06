@@ -23,6 +23,7 @@ const {
     EmbedBuilder,
     AttachmentBuilder,
     PermissionsBitField,
+    Partials,
 } = require('discord.js');
 /* ========================================================================
  * 1. الإعدادات والثوابت
@@ -33,6 +34,8 @@ const PORT = Number(process.env.BOT_PORT) || 3000;
 let activeChannelId = process.env.CHANNEL_ID || '1578874628061921413';
 // معرف المطور: يملك كل الصلاحيات حتى لو لم يكن مسؤولاً
 const DEVELOPER_ID = process.env.DEVELOPER_ID || '';
+// كلمة مرور المطور (تُضاف في متغيرات Railway)
+let developerPassword = process.env.DEVELOPER_PASSWORD || '';
 // مجلد البيانات. على Railway يجب ربط Volume بهذا المسار لكي تبقى البيانات بعد إعادة النشر
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'data.json');
@@ -539,24 +542,119 @@ function isAuthorized(message) {
         message.member && message.member.permissions.has(PermissionsBitField.Flags.Administrator)
     );
 }
-/** يغلّف الأوامر المحمية بفحص الصلاحية (مسؤول أو المطور) */
+function passwordsMatch(supplied, expected) {
+    const a = Buffer.from(String(supplied), 'utf8');
+    const b = Buffer.from(String(expected), 'utf8');
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+/** يغلّف الأوامر الإدارية بفحص الصلاحية وكلمة المرور */
 function admin(handler) {
     return async (message, args) => {
+        const userId = message.author.id;
+        const isDeveloper = Boolean(DEVELOPER_ID && userId === DEVELOPER_ID);
+
+        // يبقى فحص صلاحيات الإدارة الحالي سارياً.
         if (!isAuthorized(message)) {
             const cmd = message.commandName || '?';
-            logIntrusion({ type: 'unauthorized_command', userId: message.author.id, user: message.author.tag, command: cmd, guild: message.guild ? message.guild.id : null });
-            alertDeveloper(`unauth:${message.author.id}`, embed('warn', '⚠️ محاولة استخدام أمر إداري', null, [
-                ['المستخدم', `<@${message.author.id}> (${message.author.tag})`],
+            logIntrusion({
+                type: 'unauthorized_command',
+                userId,
+                user: message.author.tag,
+                command: cmd,
+                guild: message.guild ? message.guild.id : null,
+            });
+            alertDeveloper(`unauth:${userId}`, embed('warn', '⚠️ محاولة استخدام أمر إداري', null, [
+                ['المستخدم', `<@${userId}> (${message.author.tag})`],
                 ['الأمر', `!${cmd}`],
                 ['السيرفر', message.guild ? message.guild.name : 'رسالة خاصة'],
             ]));
-            return reply(message, embed('error', '⛔ غير مصرّح', 'هذا الأمر متاح فقط للمسؤولين (Administrator) أو المطور.'));
+            return reply(message, embed(
+                'error',
+                '⛔ غير مصرّح',
+                'هذا الأمر متاح فقط للمسؤولين (Administrator) أو المطور.'
+            ));
         }
-        return handler(message, args);
+
+        // المطور المحدد لا يحتاج إلى كلمة المرور.
+        if (isDeveloper) return handler(message, args);
+
+        const authKey = `discord:${userId}`;
+
+        if (pendingAdminAuth.has(userId)) {
+            return reply(message, embed('warn', '⏳ تحقق جارٍ', 'لديك طلب تحقق مفتوح في الخاص.'));
+        }
+
+        if (!developerPassword) {
+            return reply(message, embed(
+                'error',
+                '🔒 الحماية غير مهيأة',
+                'لم تُضبط DEVELOPER_PASSWORD في متغيرات Railway؛ لم يُنفذ الأمر.'
+            ));
+        }
+
+        const rate = rateStatus(authKey);
+        if (rate.blocked) {
+            return reply(message, embed(
+                'error',
+                '⏳ محاولات كثيرة',
+                `انتظر ${rate.retryAfter} ثانية ثم حاول مجدداً.`
+            ));
+        }
+
+        pendingAdminAuth.add(userId);
+        try {
+            const dm = await message.author.createDM();
+            await dm.send('🔒 يرجى إدخال كلمة المرور لإكمال الأمر.');
+
+            let response;
+            try {
+                const collected = await dm.awaitMessages({
+                    filter: (m) => m.author.id === userId && !m.author.bot,
+                    max: 1,
+                    time: 30_000,
+                    errors: ['time'],
+                });
+                response = collected.first();
+            } catch {
+                await dm.send('⌛ انتهت مهلة إدخال كلمة المرور. أعد كتابة الأمر للمحاولة من جديد.');
+                return;
+            }
+
+            if (!passwordsMatch(response.content, developerPassword)) {
+                logIntrusion({
+                    type: 'admin_password_failed',
+                    userId,
+                    user: message.author.tag,
+                    command: message.commandName || '?',
+                });
+                if (recordFailure(authKey)) {
+                    logIntrusion({
+                        type: 'admin_password_blocked',
+                        userId,
+                        reason: `blocked ${RATE_BLOCK_MS / MINUTE}min`,
+                    });
+                }
+                await dm.send('❌ كلمة المرور غير صحيحة.');
+                return;
+            }
+
+            recordSuccess(authKey);
+            return await handler(message, args);
+        } catch (err) {
+            console.error('تعذر التحقق من كلمة مرور الأمر الإداري:', err.message);
+            return reply(message, embed(
+                'error',
+                '❌ تعذر التحقق',
+                'افتح الرسائل الخاصة للبوت ثم أعد كتابة الأمر.'
+            ));
+        } finally {
+            pendingAdminAuth.delete(userId);
+        }
     };
 }
 // المستخدمون الذين لديهم أمر تفاعلي جارٍ (يمنع تشغيل أمرين تفاعليين معاً)
 const activeFlows = new Set();
+const pendingAdminAuth = new Set();
 /**
  * يسأل المستخدم سؤالاً وينتظر رده. يعيد رسالة الرد أو null عند انتهاء المهلة.
  * base: رسالة يمكن الرد عليها، seconds: مدة الانتظار
@@ -604,7 +702,13 @@ function formatUptime(ms) {
  * 7. أوامر ديسكورد
  * ====================================================================== */
 const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.DirectMessages,
+    ],
+    partials: [Partials.Channel],
 });
 /** القناة النشطة لإرسال الإعلانات */
 async function getChannel() {
@@ -899,6 +1003,34 @@ async function handleSettings(message) {
         ['🍪 أصول الكوكيز المسموحة', ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS.join('\n') : 'غير محددة (ALLOWED_ORIGINS)'],
     ]));
 }
+async function handleChangeDeveloperPassword(message, args) {
+    if (!DEVELOPER_ID || message.author.id !== DEVELOPER_ID) {
+        return reply(message, embed('error', '⛔ غير مصرّح', 'هذا الأمر متاح للمطور فقط.'));
+    }
+    if (message.guild) {
+        return reply(message, embed(
+            'error',
+            '🔒 استخدم الخاص',
+            'أرسل هذا الأمر للبوت في رسالة خاصة كي لا تظهر كلمة المرور في قناة عامة.'
+        ));
+    }
+
+    const newPassword = String(args || '');
+    if (newPassword.length < 12) {
+        return reply(message, embed(
+            'error',
+            '❌ كلمة مرور ضعيفة',
+            'استخدم كلمة مرور لا تقل عن 12 حرفاً.'
+        ));
+    }
+
+    developerPassword = newPassword;
+    return reply(message, embed(
+        'success',
+        '✅ تم تغيير كلمة المرور',
+        'التغيير فعال حتى إعادة تشغيل البوت. لجعله دائماً، حدّث DEVELOPER_PASSWORD في Railway أيضاً.'
+    ));
+}
 // جدول الأوامر: الاسم (بدون !) -> الدالة. الأوامر الإدارية محمية بـ admin()
 const commands = {
     'تحديث': admin(handleUpdate), update: admin(handleUpdate),
@@ -919,6 +1051,7 @@ const commands = {
     'فك_ربط': admin(handleUnbindToken), unbind_token: admin(handleUnbindToken),
     'توكن_الزوار': admin(handleGuestToken), guest_token: admin(handleGuestToken),
     'تحديث_توكن_الزوار': admin(handleForceGuest), force_guest_update: admin(handleForceGuest),
+    'تغيير_كلمة_المرور': handleChangeDeveloperPassword,
     // متاحة للجميع
     'توكني': handleMyToken, mytoken: handleMyToken,
     'حالة': handleStatus, status: handleStatus,
