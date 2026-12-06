@@ -13,10 +13,10 @@ const DEVELOPER_ID = process.env.DEVELOPER_ID || '';
 const PORT = process.env.PORT || 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const startedAt = Date.now();
-const STATIC_TOKEN = process.env.VERIFY_TOKEN || 'NEXORA-VIP-2024';
+const GUEST_TOKEN_TTL_MS = Number(process.env.GUEST_TOKEN_TTL_MS) || 60 * 60 * 1000;
 const USER_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // expiresAt: رقم (ms) أو null = لا ينتهي أبداً
-const validTokens = [{ token: STATIC_TOKEN, expiresAt: null }];
+const validTokens = [];
 
 function pruneTokens() {
     const now = Date.now();
@@ -26,7 +26,29 @@ function pruneTokens() {
     }
 }
 
+// ---------- guest token (rotates every hour) ----------
+let currentGuestToken = '';
+let guestTokenExpires = 0;
+let guestTimer = null;
+
+function rotateGuestToken() {
+    currentGuestToken = `GUEST-${randomBlock()}-${randomBlock()}`;
+    guestTokenExpires = Date.now() + GUEST_TOKEN_TTL_MS;
+    // نعيد جدولة المؤقت لكي يبقى التوكن الجديد صالحاً مدته الكاملة حتى لو غُيّر يدوياً
+    clearTimeout(guestTimer);
+    guestTimer = setTimeout(rotateGuestToken, GUEST_TOKEN_TTL_MS);
+    console.log('🔄 تم توليد توكن زوار جديد.');
+}
+
 function findValidToken(token) {
+    if (
+        token &&
+        currentGuestToken &&
+        token === currentGuestToken &&
+        guestTokenExpires > Date.now()
+    ) {
+        return { token, expiresAt: guestTokenExpires };
+    }
     const t = validTokens.find((x) => x.token === token);
     if (!t) return null;
     if (t.expiresAt !== null && t.expiresAt <= Date.now()) return null;
@@ -173,6 +195,17 @@ async function handleMyToken(message) {
     if (message.guild) await message.reply('📩 أرسلت لك التوكن في الخاص.');
 }
 
+async function handleGuestToken(message) {
+    const exp = Math.floor(guestTokenExpires / 1000);
+    return message.reply(`🎟️ توكن الزوار الحالي: \`${currentGuestToken}\`\n⏳ ينتهي: <t:${exp}:F> (<t:${exp}:R>)`);
+}
+
+async function handleForceGuest(message) {
+    rotateGuestToken();
+    const exp = Math.floor(guestTokenExpires / 1000);
+    return message.reply(`✅ تم توليد توكن زوار جديد: \`${currentGuestToken}\`\n⏳ ينتهي: <t:${exp}:F> (<t:${exp}:R>)\nالتوكن السابق لم يعد صالحاً.`);
+}
+
 async function handleStats(message) {
     return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${(pruneTokens(), validTokens.length)}`);
 }
@@ -242,6 +275,10 @@ const commands = {
     broadcast: admin(handleBroadcast),
     'قناة': admin(handleChannel),
     channel: admin(handleChannel),
+    'توكن_الزوار': admin(handleGuestToken),
+    guest_token: admin(handleGuestToken),
+    'تحديث_توكن_الزوار': admin(handleForceGuest),
+    force_guest_update: admin(handleForceGuest),
     'توكني': handleMyToken,
     mytoken: handleMyToken,
     'حالة': handleStatus,
@@ -350,6 +387,7 @@ const server = http.createServer((req, res) => {
     }
 });
 
+rotateGuestToken();
 server.listen(PORT, '0.0.0.0', () => console.log(`🌐 الخادم يعمل على المنفذ ${PORT}`));
 
 process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
