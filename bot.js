@@ -1090,10 +1090,20 @@ function clientIp(req) {
     return req.socket.remoteAddress || 'unknown';
 }
 
-/** ترويسات CORS: أصل محدد مع كوكيز إن كان مسموحاً، وإلا * */
+/**
+ * ترويسات CORS.
+ * - مسارات الكوكي (/api/login و/api/session و/api/logout): الكوكيز فقط للأصول في ALLOWED_ORIGINS.
+ * - باقي المسارات لا تستخدم كوكيز، فنعكس أصل الطلب مع Allow-Credentials كي لا يرفضها
+ *   المتصفح إذا أرسلتها الصفحة بـ credentials: 'include'.
+ */
 function applyCors(req, res) {
     const origin = req.headers.origin;
-    if (origin && ALLOWED_ORIGINS.includes(origin)) {
+    let pathname = '';
+    try {
+        pathname = new URL(req.url, 'http://localhost').pathname;
+    } catch {}
+    const cookieRoute = ['/api/login', '/api/session', '/api/logout'].includes(pathname);
+    if (origin && (ALLOWED_ORIGINS.includes(origin) || !cookieRoute)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
