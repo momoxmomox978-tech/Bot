@@ -62,6 +62,14 @@ const RATE_MAX_FAILS = 5;
 const RATE_WINDOW_MS = 10 * MINUTE;
 const RATE_BLOCK_MS = 15 * MINUTE;
 
+// الطبقة الأمنية الثانية: حد الطلبات العام، التنبيهات، وسجل المحاولات
+const FLOOD_MAX_REQUESTS = 60; // طلب في الدقيقة لكل IP
+const FLOOD_WINDOW_MS = MINUTE;
+const ALERT_FAILS_PER_MINUTE = 10; // أكثر من 10 محاولات فاشلة في دقيقة = تنبيه
+const ALERT_COOLDOWN_MS = 5 * MINUTE; // أقل فاصل بين تنبيهين متشابهين
+const INTRUSION_FILE = path.join(DATA_DIR, 'intrusions.log');
+const INTRUSION_MAX_BYTES = 5 * 1024 * 1024;
+
 const startedAt = Date.now();
 
 /* ========================================================================
@@ -165,6 +173,7 @@ function loadData() {
                 ownerId: t.ownerId || null,
                 maxUses: t.maxUses ?? null,
                 uses: t.uses || 0,
+                boundTo: t.boundTo || null,
                 createdAt: t.createdAt || Date.now(),
             });
         }
@@ -226,6 +235,7 @@ const REASON_MESSAGES = {
     expired: 'انتهت صلاحية هذا التوكن.',
     exhausted: 'استُهلكت جميع استخدامات هذا التوكن.',
     blocked: 'هذا الحساب محظور من استخدام التوكنات.',
+    bound: 'هذا التوكن مرتبط بجهاز آخر ولا يمكن استخدامه من هنا.',
     rate_limited: 'محاولات خاطئة كثيرة. حاول مرة أخرى لاحقاً.',
 };
 
@@ -233,7 +243,7 @@ const REASON_MESSAGES = {
  * يفحص توكناً: يعيد { ok:true, entry, expiresAt, remainingUses } أو { ok:false, reason }
  * entry = null لتوكن الزوار (استخدامات غير محدودة)
  */
-function checkToken(token) {
+function checkToken(token, binding) {
     if (!token || typeof token !== 'string') return { ok: false, reason: 'invalid' };
     const now = Date.now();
 
@@ -247,6 +257,14 @@ function checkToken(token) {
     if (t.ownerId && blacklist.has(t.ownerId)) return { ok: false, reason: 'blocked' };
     if (t.expiresAt !== null && t.expiresAt <= now) return { ok: false, reason: 'expired' };
     if (t.maxUses !== null && t.uses >= t.maxUses) return { ok: false, reason: 'exhausted' };
+    // ربط التوكن بالجهاز: أول استخدام ناجح يربطه، وأي جهاز آخر يُرفض
+    if (binding) {
+        if (t.boundTo && t.boundTo !== binding) return { ok: false, reason: 'bound' };
+        if (!t.boundTo) {
+            t.boundTo = binding;
+            saveSoon();
+        }
+    }
     return {
         ok: true,
         entry: t,
@@ -303,16 +321,126 @@ function recordFailure(ip) {
     let a = attempts.get(ip);
     if (!a || now - a.first > RATE_WINDOW_MS) a = { count: 0, first: now, blockedUntil: 0 };
     a.count++;
+    let newlyBlocked = false;
     if (a.count >= RATE_MAX_FAILS) {
         a.blockedUntil = now + RATE_BLOCK_MS;
         a.count = 0;
         a.first = now;
+        newlyBlocked = true;
     }
     attempts.set(ip, a);
+    return newlyBlocked;
 }
 
 function recordSuccess(ip) {
     attempts.delete(ip);
+}
+
+/* ========================================================================
+ * 3.5 الطبقة الأمنية الثانية: ربط التوكن بالجهاز، حد الطلبات العام،
+ *     سجل المحاولات، والتنبيهات
+ * ====================================================================== */
+
+// --- حد الطلبات العام لكل IP (الحماية من الإغراق) ---
+const floods = new Map(); // ip -> { count, start, logged }
+
+function floodCheck(ip) {
+    const now = Date.now();
+    let f = floods.get(ip);
+    if (!f || now - f.start >= FLOOD_WINDOW_MS) f = { count: 0, start: now, logged: false };
+    f.count++;
+    floods.set(ip, f);
+    if (f.count <= FLOOD_MAX_REQUESTS) return { ok: true };
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((f.start + FLOOD_WINDOW_MS - now) / 1000)), first: !f.logged, mark: () => (f.logged = true) };
+}
+
+// --- ربط التوكن ---
+/** معرّف الجهاز من ?device= أو ترويسة X-Device-Id، وإلا نستخدم IP. نخزّن بصمة مجزّأة فقط */
+function requestBinding(req) {
+    let device = '';
+    try {
+        device = new URL(req.url, 'http://localhost').searchParams.get('device') || '';
+    } catch {}
+    device = String(device || req.headers['x-device-id'] || '').trim();
+    const key = /^[A-Za-z0-9_-]{8,64}$/.test(device) ? `d:${device}` : `ip:${clientIp(req)}`;
+    return crypto.createHash('sha256').update(`${secret}|bind|${key}`).digest('hex').slice(0, 24);
+}
+
+// --- سجل المحاولات المشبوهة ---
+const recentIntrusions = []; // آخر 50 حدثاً للأمر !الامان
+const failTimes = []; // أوقات المحاولات الفاشلة (لتنبيه الـ 10 في الدقيقة)
+const alertCooldowns = new Map(); // مفتاح التنبيه -> آخر وقت
+
+/** يُخفي وسط التوكن الحقيقي كي لا تُخزَّن توكنات صالحة كاملة في السجل */
+function maskToken(token, real) {
+    const t = String(token || '').slice(0, 64);
+    if (!real || t.length < 8) return t;
+    return `${t.slice(0, 5)}****${t.slice(-2)}`;
+}
+
+/** يكتب حدثاً في intrusions.log (JSON لكل سطر) مع تدوير الملف عند تجاوز الحجم */
+function logIntrusion(ev) {
+    const entry = { time: new Date().toISOString(), ...ev };
+    recentIntrusions.push(entry);
+    if (recentIntrusions.length > 50) recentIntrusions.shift();
+    try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        if (fs.existsSync(INTRUSION_FILE) && fs.statSync(INTRUSION_FILE).size > INTRUSION_MAX_BYTES) {
+            fs.renameSync(INTRUSION_FILE, `${INTRUSION_FILE}.1`);
+        }
+        fs.appendFileSync(INTRUSION_FILE, JSON.stringify(entry) + '\n');
+    } catch (err) {
+        console.error('تعذر كتابة سجل الاختراق:', err.message);
+    }
+    console.warn(`🛡️ ${entry.type} ${entry.ip || entry.userId || ''} ${entry.reason || ''}`);
+}
+
+/** يرسل تنبيهاً في قناة التحديثات (مع فاصل زمني لمنع الإزعاج) */
+async function alertChannel(key, e) {
+    const now = Date.now();
+    if (now - (alertCooldowns.get(key) || 0) < ALERT_COOLDOWN_MS) return;
+    alertCooldowns.set(key, now);
+    try {
+        const channel = await getChannel();
+        if (channel) await channel.send({ embeds: [e] });
+    } catch (err) {
+        console.error('تعذر إرسال التنبيه:', err.message);
+    }
+}
+
+/** تنبيه المطور في الخاص (DEVELOPER_ID)، وإن لم يُضبط أو أغلق خاصه يُرسل في القناة */
+async function alertDeveloper(key, e) {
+    const now = Date.now();
+    if (now - (alertCooldowns.get(key) || 0) < 60 * 1000) return;
+    alertCooldowns.set(key, now);
+    try {
+        if (DEVELOPER_ID) {
+            const dev = await client.users.fetch(DEVELOPER_ID);
+            await dev.send({ embeds: [e] });
+            return;
+        }
+    } catch (err) {
+        console.error('تعذر تنبيه المطور في الخاص:', err.message);
+    }
+    try {
+        const channel = await getChannel();
+        if (channel) await channel.send({ embeds: [e] });
+    } catch {}
+}
+
+/** يسجل محاولة دخول فاشلة، ويُنبّه إذا تجاوزت 10 محاولات في دقيقة */
+function recordFailedLogin(ip, token, reason, real) {
+    logIntrusion({ type: 'failed_login', ip, reason, token: maskToken(token, real) });
+    const now = Date.now();
+    failTimes.push(now);
+    while (failTimes.length && now - failTimes[0] > MINUTE) failTimes.shift();
+    if (failTimes.length > ALERT_FAILS_PER_MINUTE) {
+        alertChannel('fails', embed('error', '🚨 تنبيه أمني: محاولات دخول فاشلة', `سُجلت **${failTimes.length}** محاولة فاشلة خلال آخر دقيقة.`, [
+            ['آخر IP', ip],
+            ['السبب', reason],
+            ['السجل', 'الأمر !الامان يعرض آخر الأحداث'],
+        ]));
+    }
 }
 
 /* ========================================================================
@@ -477,6 +605,13 @@ function isAuthorized(message) {
 function admin(handler) {
     return async (message, args) => {
         if (!isAuthorized(message)) {
+            const cmd = message.commandName || '?';
+            logIntrusion({ type: 'unauthorized_command', userId: message.author.id, user: message.author.tag, command: cmd, guild: message.guild ? message.guild.id : null });
+            alertDeveloper(`unauth:${message.author.id}`, embed('warn', '⚠️ محاولة استخدام أمر إداري', null, [
+                ['المستخدم', `<@${message.author.id}> (${message.author.tag})`],
+                ['الأمر', `!${cmd}`],
+                ['السيرفر', message.guild ? message.guild.name : 'رسالة خاصة'],
+            ]));
             return reply(message, embed('error', '⛔ غير مصرّح', 'هذا الأمر متاح فقط للمسؤولين (Administrator) أو المطور.'));
         }
         return handler(message, args);
@@ -816,6 +951,26 @@ async function handleBackup(message) {
     if (message.guild) await reply(message, embed('success', '📩 تم', 'أرسلت النسخة الاحتياطية في الخاص.'));
 }
 
+// --- !الامان : آخر الأحداث الأمنية ---
+async function handleSecurity(message) {
+    const last = recentIntrusions.slice(-10).reverse();
+    const lines = last.map((e) => `\`${e.time.slice(11, 19)}\` **${e.type}** ${e.ip || e.userId || ''} ${e.reason || e.command || ''}`);
+    return reply(message, embed('info', '🛡️ سجل الأمان', lines.join('\n') || 'لا توجد أحداث منذ التشغيل.', [
+        ['فشل خلال آخر دقيقة', String(failTimes.filter((t) => Date.now() - t < MINUTE).length), true],
+        ['عناوين محظورة الآن', String([...attempts.values()].filter((a) => a.blockedUntil > Date.now()).length), true],
+        ['ملف السجل', INTRUSION_FILE],
+    ]));
+}
+
+// --- !فك_ربط [توكن] : فك ربط توكن بجهازه (عند تغيير المستخدم لجهازه) ---
+async function handleUnbindToken(message, args) {
+    const t = validTokens.get((args || '').trim());
+    if (!t) return reply(message, embed('error', '❌ توكن غير موجود', '`!فك_ربط [التوكن]`'));
+    t.boundTo = null;
+    saveNow();
+    return reply(message, embed('success', '🔓 تم فك الربط', 'سيرتبط التوكن بأول جهاز يستخدمه بعد الآن.'));
+}
+
 // --- !حالة و !اعدادات (متاحان للجميع) ---
 async function handleStatus(message) {
     return reply(message, embed('info', '📊 حالة البوت', null, [
@@ -855,6 +1010,8 @@ const commands = {
     'رسالة': admin(handleDirectMessage), dm: admin(handleDirectMessage),
     'تنظيف': admin(handleCleanup), cleanup: admin(handleCleanup),
     'نسخة_احتياطية': admin(handleBackup), backup: admin(handleBackup),
+    'الامان': admin(handleSecurity), 'الأمان': admin(handleSecurity), security: admin(handleSecurity),
+    'فك_ربط': admin(handleUnbindToken), unbind_token: admin(handleUnbindToken),
     'توكن_الزوار': admin(handleGuestToken), guest_token: admin(handleGuestToken),
     'تحديث_توكن_الزوار': admin(handleForceGuest), force_guest_update: admin(handleForceGuest),
     // متاحة للجميع
@@ -865,7 +1022,7 @@ const commands = {
 
 const UNKNOWN_HELP =
     'الأمر غير معروف، الأوامر المتاحة هي: !تحديث، !إلغاء، !حالة\n\n' +
-    '**الإدارة:** !تحديث_مجدول، !اشعار، !توليد، !حظر، !الغاء_حظر، !احصائيات، !اذاعة، !قناة، !اعضاء، !رسالة، !تنظيف، !نسخة_احتياطية، !توكن_الزوار، !تحديث_توكن_الزوار\n' +
+    '**الإدارة:** !تحديث_مجدول، !اشعار، !توليد، !حظر، !الغاء_حظر، !احصائيات، !اذاعة، !قناة، !اعضاء، !رسالة، !تنظيف، !نسخة_احتياطية، !الامان، !فك_ربط، !توكن_الزوار، !تحديث_توكن_الزوار\n' +
     '**للجميع:** !توكني، !حالة، !اعدادات';
 
 // حماية من معالجة الرسالة نفسها مرتين داخل هذه العملية
@@ -882,6 +1039,7 @@ client.on('messageCreate', async (message) => {
         const name = body.split(/\s+/)[0].toLowerCase();
         if (!name) return;
         const args = body.slice(name.length).trim();
+        message.commandName = name;
 
         const handler = Object.hasOwn(commands, name) ? commands[name] : null;
         if (handler) {
@@ -943,7 +1101,7 @@ function applyCors(req, res) {
         res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Device-Id');
 }
 
 function sendJson(res, status, body) {
@@ -987,22 +1145,40 @@ function tokenReply(check) {
     return { valid: false, reason: check.reason, message: REASON_MESSAGES[check.reason] };
 }
 
-/** فحص توكن مع تحديد المحاولات؛ يعيد { status, body, check } */
+/** فحص توكن مع تحديد المحاولات وربط الجهاز وتسجيل الفشل؛ يعيد { status, body, check } */
 function guardedCheck(req, token) {
     const ip = clientIp(req);
     const rate = rateStatus(ip);
     if (rate.blocked) {
         return { status: 429, body: { valid: false, reason: 'rate_limited', message: REASON_MESSAGES.rate_limited, retryAfter: rate.retryAfter } };
     }
-    const check = checkToken(token);
-    if (check.ok) recordSuccess(ip);
-    else if (check.reason === 'invalid') recordFailure(ip);
-    return { status: 200, body: tokenReply(check), check };
+    const check = checkToken(token, requestBinding(req));
+    if (check.ok) {
+        recordSuccess(ip);
+    } else {
+        // التوكن حقيقي (منتهٍ/مستهلك/مربوط/محظور) أم مجهول؟
+        recordFailedLogin(ip, token, check.reason, check.reason !== 'invalid');
+        // التخمين الخاطئ ومحاولة استخدام توكن مربوط بجهاز آخر يُحتسبان ضمن حد الـ 5
+        if (check.reason === 'invalid' || check.reason === 'bound') {
+            if (recordFailure(ip)) logIntrusion({ type: 'ip_blocked', ip, reason: `blocked ${RATE_BLOCK_MS / MINUTE}min` });
+        }
+    }
+    return { status: check.ok ? 200 : check.reason === 'bound' ? 403 : 200, body: tokenReply(check), check };
 }
 
 const server = http.createServer((req, res) => {
     try {
         applyCors(req, res);
+        // حد الطلبات العام: 60 طلباً في الدقيقة لكل IP
+        const flood = floodCheck(clientIp(req));
+        if (!flood.ok) {
+            if (flood.first) {
+                flood.mark();
+                logIntrusion({ type: 'flood', ip: clientIp(req), reason: `>${FLOOD_MAX_REQUESTS} req/min` });
+            }
+            res.setHeader('Retry-After', String(flood.retryAfter));
+            return sendJson(res, 429, { error: 'too_many_requests', message: 'طلبات كثيرة جداً. حاول لاحقاً.', retryAfter: flood.retryAfter });
+        }
         if (req.method === 'OPTIONS') {
             res.writeHead(204);
             return res.end();
@@ -1060,7 +1236,7 @@ const server = http.createServer((req, res) => {
             case '/api/session': {
                 const s = readSession(req);
                 if (!s) return sendJson(res, 200, { valid: false, reason: 'no_session', message: 'لا توجد جلسة.' });
-                const check = checkToken(s.t); // نعيد فحص التوكن: قد ينتهي أو يُحظر صاحبه أو يتبدل توكن الزوار
+                const check = checkToken(s.t, requestBinding(req)); // نعيد فحص التوكن: قد ينتهي أو يُحظر صاحبه أو يتبدل توكن الزوار
                 return sendJson(res, 200, tokenReply(check));
             }
 
@@ -1094,6 +1270,7 @@ function startTimers() {
     setInterval(async () => {
         pruneTokens();
         pruneStats();
+        for (const [ip, f] of floods) if (Date.now() - f.start >= FLOOD_WINDOW_MS) floods.delete(ip);
         for (const [ip, a] of attempts) if (a.blockedUntil < Date.now() && Date.now() - a.first > RATE_WINDOW_MS) attempts.delete(ip);
         try {
             // لم تصل إشارة /ping منذ 24 ساعة: تنبيه في القناة (مرة واحدة)
