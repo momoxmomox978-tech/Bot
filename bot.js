@@ -17,13 +17,12 @@ const GUEST_TOKEN_TTL_MS = Number(process.env.GUEST_TOKEN_TTL_MS) || 60 * 60 * 1
 const MAX_TOKEN_MINUTES = 525600; // سنة
 const USER_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // expiresAt: رقم (ms) أو null = لا ينتهي أبداً
-const validTokens = [];
+const validTokens = new Map(); // token -> { expiresAt, ownerId? }
 
 function pruneTokens() {
     const now = Date.now();
-    for (let i = validTokens.length - 1; i >= 0; i--) {
-        const t = validTokens[i];
-        if (t.expiresAt !== null && t.expiresAt <= now) validTokens.splice(i, 1);
+    for (const [token, t] of validTokens) {
+        if (t.expiresAt !== null && t.expiresAt <= now) validTokens.delete(token);
     }
 }
 
@@ -50,7 +49,7 @@ function findValidToken(token) {
     ) {
         return { token, expiresAt: guestTokenExpires };
     }
-    const t = validTokens.find((x) => x.token === token);
+    const t = validTokens.get(token);
     if (!t) return null;
     if (t.expiresAt !== null && t.expiresAt <= Date.now()) return null;
     return t;
@@ -188,9 +187,9 @@ async function handleGenerate(message) {
     let token;
     do {
         token = `NX-${randomBlock()}-${randomBlock()}`;
-    } while (validTokens.some((x) => x.token === token));
+    } while (validTokens.has(token));
     const expiresAt = Date.now() + minutes * 60_000;
-    validTokens.push({ token, expiresAt });
+    validTokens.set(token, { expiresAt });
 
     const ts = Math.floor(expiresAt / 1000);
     const embed = new EmbedBuilder()
@@ -212,14 +211,17 @@ async function handleGenerate(message) {
 async function handleMyToken(message) {
     pruneTokens();
     // إن كان لدى المستخدم توكن ساري، نعيد إرساله بدل توليد آخر
-    let entry = validTokens.find((x) => x.ownerId === message.author.id);
+    let entry = null;
+    for (const [token, t] of validTokens) {
+        if (t.ownerId === message.author.id) entry = { token, ...t };
+    }
     if (!entry) {
         let token;
         do {
             token = `NX-${randomBlock()}-${randomBlock()}`;
-        } while (validTokens.some((x) => x.token === token));
+        } while (validTokens.has(token));
         entry = { token, expiresAt: Date.now() + USER_TOKEN_TTL_MS, ownerId: message.author.id };
-        validTokens.push(entry);
+        validTokens.set(token, { expiresAt: entry.expiresAt, ownerId: entry.ownerId });
     }
     const exp = Math.floor(entry.expiresAt / 1000);
     try {
@@ -227,7 +229,7 @@ async function handleMyToken(message) {
             `🔑 توكنك: \`${entry.token}\`\n⏳ ينتهي: <t:${exp}:F> (<t:${exp}:R>)`
         );
     } catch {
-        validTokens.splice(validTokens.indexOf(entry), 1);
+        validTokens.delete(entry.token);
         return message.reply('❌ تعذر إرسال رسالة خاصة. فعّل الرسائل الخاصة من إعدادات الخصوصية في السيرفر ثم أعد المحاولة.');
     }
     if (message.guild) await message.reply('📩 أرسلت لك التوكن في الخاص.');
@@ -245,7 +247,7 @@ async function handleForceGuest(message) {
 }
 
 async function handleStats(message) {
-    return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${(pruneTokens(), validTokens.length)}`);
+    return message.reply(`📈 عدد الزيارات (إشارات /ping): **${visits}**\n🔑 عدد التوكنات الصالحة: ${(pruneTokens(), validTokens.size)}`);
 }
 
 async function handleBroadcast(message, args) {
